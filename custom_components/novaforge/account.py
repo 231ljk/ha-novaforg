@@ -237,6 +237,8 @@ class AccountHub:
         _LOGGER.info("NovaForge 账号中枢已启动（手机 App 可通过本 HA 登录与控制）")
         # 不阻塞 HA 启动：后台发布自动发现信息
         self.hass.async_create_task(self.async_publish_hub())
+        # 把本机 HA 地址登记到云端家庭通讯录（手机端免填地址）
+        self.hass.async_create_task(self.async_register_cloud_home())
         if self._unsub_publish is None:
             self._unsub_publish = async_track_time_interval(
                 self.hass, self._async_publish_tick, timedelta(seconds=HUB_PUBLISH_INTERVAL)
@@ -249,6 +251,39 @@ class AccountHub:
 
     async def _async_publish_tick(self, _now: Any) -> None:
         await self.async_publish_hub()
+        await self.async_register_cloud_home()
+
+    async def async_register_cloud_home(self) -> dict[str, Any]:
+        """用统一账号把本 HA 地址写进云端家庭通讯录。
+
+        手机 App / 网页版登录同一个邮箱账号后即可自动发现这台家庭。
+        """
+        conf = self.cloud_entry
+        if not (conf.get("email") and conf.get("token") and conf.get("tokenTs")):
+            return {"ok": False, "error": "尚未登录 NovaForge 账号"}
+        urls = self.hub_urls()
+        if not urls:
+            _LOGGER.warning(
+                "NovaForge: 未配置内网/外网地址，手机无法自动发现本 HA"
+                "（设置 → 系统 → 网络 中填写地址即可）"
+            )
+            return {"ok": False, "error": "HA 未配置可访问地址"}
+        outcome = await self._cloud.async_register_home(
+            {
+                "email": conf.get("email"),
+                "token": conf.get("token"),
+                "tokenTs": conf.get("tokenTs"),
+            },
+            urls[0],
+            self.hass.config.location_name or "NovaForge 家庭",
+        )
+        if outcome.get("ok"):
+            _LOGGER.debug("NovaForge: 已在云端登记家庭地址 %s", urls[0])
+        else:
+            _LOGGER.warning(
+                "NovaForge: 云端登记家庭地址失败：%s", outcome.get("message")
+            )
+        return outcome
 
     async def async_unload(self) -> None:
         if self._unsub_publish is not None:
