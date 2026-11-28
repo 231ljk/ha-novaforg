@@ -2,24 +2,112 @@
   "config": {
     "step": {
       "user": {
-        "title": "连接 NovaForge 设备",
-        "description": "输入运行 NovaForge 固件设备的 IP 地址。",
+        "title": "NovaForge",
+        "menu_options": {
+          "github": "绑定 GitHub 账号（手机免填地址，同账号自动对接）",
+          "account": "账号中枢（手机 App 登录到这台 Home Assistant）",
+          "device": "通过 IP 地址添加 NovaForge 开发板"
+        }
+      },
+      "github": {
+        "title": "绑定 GitHub 账号",
+        "description": "在浏览器打开 {url}，输入代码 **{code}** 并授权（需要 gist 权限）。\n\n绑定成功后，本 HA 的地址会写入该账号的私有 Gist；手机 App 用同一个 GitHub 账号登录即可自动发现这台 HA，**无需填写任何地址**。",
         "data": {
-          "host": "主机",
+          "authorized": "我已在 GitHub 上完成授权"
+        }
+      },
+      "account": {
+        "title": "NovaForge 账号中枢",
+        "description": "用你在 App 里的 NovaForge 账号登录（邮箱 + 密码）。账号由 NovaForge 云服务统一托管，这里不需要填邮箱服务器，也不用填任何密钥。\n\n登录后，手机 App 用同一个账号即可自动发现这台 Home Assistant，不用填地址、也不用长期令牌。\n\n还没有账号？先在 App 里注册，再回到这里登录。\n\n云端地址：{endpoint}\n上次错误：{error_detail}",
+        "data": {
+          "email": "NovaForge 账号邮箱",
+          "password": "密码",
+          "cloud_endpoint": "云端地址（可选，留空用官方地址）"
+        }
+      },
+      "device": {
+        "title": "连接 NovaForge 开发板",
+        "description": "输入运行 NovaForge 固件的设备 IP 地址和控制授权码（在 NovaForge Studio → Home Assistant 页面查看）。",
+        "data": {
+          "host": "设备地址",
+          "token": "控制授权码",
           "port": "端口"
         }
       },
       "zeroconf_confirm": {
-        "title": "发现 NovaForge 设备",
-        "description": "在局域网中发现 **{name}**（`{id}`），要添加它吗？"
+        "title": "发现 NovaForge 开发板",
+        "description": "在网络中发现 **{name}**（`{id}`）。请粘贴 NovaForge Studio 中的控制授权码，以授权本 Home Assistant 控制该设备。",
+        "data": {
+          "token": "控制授权码"
+        }
+      },
+      "reconfigure": {
+        "title": "NovaForge 账号中枢",
+        "description": "重新登录以更换 NovaForge 账号或云端地址。\n\n当前云端地址：{endpoint}\n上次错误：{error_detail}",
+        "data": {
+          "email": "NovaForge 账号邮箱",
+          "password": "密码",
+          "cloud_endpoint": "云端地址（可选，留空用官方地址）"
+        }
       }
     },
     "error": {
-      "cannot_connect": "无法连接设备"
+      "cannot_connect": "无法连接设备，请确认地址正确且处于同一网络。",
+      "invalid_token": "设备拒绝了控制授权码，请核对 NovaForge Studio → Home Assistant 页面中的授权码。",
+      "github_pending": "GitHub 还没收到你的授权：请先在浏览器输入代码并点同意，再回到这里提交。",
+      "github_error": "GitHub 授权失败，请重新添加集成再试一次。",
+      "invalid_auth": "邮箱或密码不对。请用 App 里的 NovaForge 账号再试一次。",
+      "invalid_email": "邮箱格式不对，请检查后重试。",
+      "cloud_error": "NovaForge 云服务返回错误：{error_detail}"
     },
     "abort": {
-      "already_configured": "该设备已配置",
-      "no_device_id": "设备未上报 NovaForge 硬件 ID。"
+      "already_configured": "该设备已配置过。",
+      "no_device_id": "设备未上报 NovaForge 硬件 ID。",
+      "not_account_hub": "这个流程只用于 NovaForge 账号中枢。",
+      "reconfigure_successful": "账号已更新。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "AI 与腾讯生态",
+        "description": "密钥仅保存在 Home Assistant 扩展端，不会发送到小程序。留空某个模型的 API Key 即停用该模型。腾讯文档需完成 OAuth 授权（或直接粘贴 Access Token）；腾讯会议需填写 SecretId/SecretKey 以及作为会议创建者的 userid。",
+        "data": {
+          "qwen_api_key": "千问 API Key",
+          "qwen_model": "千问文本模型",
+          "qwen_vision_model": "千问图片理解模型",
+          "qwen_base_url": "千问 OpenAI 兼容接口地址",
+          "mimo_api_key": "小米 MiMo API Key",
+          "mimo_model": "小米 MiMo 模型",
+          "mimo_base_url": "MiMo OpenAI 兼容接口地址",
+          "deepseek_api_key": "DeepSeek API Key",
+          "deepseek_model": "DeepSeek 模型",
+          "glm_api_key": "智谱 GLM API Key",
+          "glm_model": "智谱 GLM 模型",
+          "doubao_api_key": "豆包（火山方舟）API Key",
+          "doubao_model": "豆包模型 / 接入点 ID",
+          "kimi_api_key": "Kimi（月之暗面）API Key",
+          "kimi_model": "Kimi 模型",
+          "hunyuan_api_key": "腾讯混元 API Key",
+          "hunyuan_model": "腾讯混元模型",
+          "tencent_secret_id": "腾讯云 SecretId",
+          "tencent_secret_key": "腾讯云 SecretKey",
+          "tencent_knowledge_base_id": "腾讯知识库 ID",
+          "tencent_region": "腾讯云地域",
+          "docs_client_id": "腾讯文档 Client ID",
+          "docs_client_secret": "腾讯文档 Client Secret",
+          "docs_redirect_uri": "腾讯文档 OAuth 回调地址",
+          "docs_access_token": "腾讯文档 Access Token（走授权流程可留空）",
+          "docs_refresh_token": "腾讯文档 Refresh Token",
+          "meeting_secret_id": "腾讯会议 SecretId",
+          "meeting_secret_key": "腾讯会议 SecretKey",
+          "meeting_sdk_id": "腾讯会议 SdkId（仅 SDK 应用需要）",
+          "meeting_user_id": "腾讯会议 userid（会议创建者）"
+        }
+      }
+    },
+    "abort": {
+      "not_account_hub": "仅 NovaForge 账号中枢支持 AI 设置。"
     }
   }
 }

@@ -42,6 +42,7 @@ class NovaForgeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         host: str,
         port: int,
         device_id: str,
+        token: str,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -53,6 +54,7 @@ class NovaForgeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.host = host
         self.port = port
         self.device_id = device_id
+        self.token = token
         self.base_url = f"http://{host}:{port}"
         self.device_name = device_id
         self.model: str | None = None
@@ -74,11 +76,15 @@ class NovaForgeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {"pins": pins, "values": values}
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch the latest state from the device."""
+        """Fetch the latest state from the device (sends the token for verification)."""
         session = async_get_clientsession(self.hass)
         try:
             async with asyncio.timeout(10):
-                resp = await session.get(f"{self.base_url}/api/state")
+                resp = await session.get(
+                    f"{self.base_url}/api/state?token={quote_plus(self.token)}"
+                )
+                if resp.status == 403:
+                    raise UpdateFailed("Device rejected the control token")
                 if resp.status != 200:
                     raise UpdateFailed(f"Device returned HTTP {resp.status}")
                 data = await resp.json(content_type=None)
@@ -91,10 +97,17 @@ class NovaForgeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_set_pin(self, key: str, value: int) -> None:
         """Set an output pin; /api/set returns the full state, applied directly."""
         session = async_get_clientsession(self.hass)
-        url = f"{self.base_url}/api/set?key={quote_plus(key)}&value={int(value)}"
+        url = (
+            f"{self.base_url}/api/set?key={quote_plus(key)}&value={int(value)}"
+            f"&token={quote_plus(self.token)}"
+        )
         try:
             async with asyncio.timeout(10):
                 resp = await session.get(url)
+                if resp.status == 403:
+                    raise HomeAssistantError(
+                        "设备拒绝了控制令牌：请在 NovaForge 软件中核对授权码"
+                    )
                 if resp.status != 200:
                     raise HomeAssistantError(f"Device returned HTTP {resp.status}")
                 data = await resp.json(content_type=None)

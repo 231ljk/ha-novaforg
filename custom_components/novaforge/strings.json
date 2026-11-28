@@ -2,24 +2,112 @@
   "config": {
     "step": {
       "user": {
+        "title": "NovaForge",
+        "menu_options": {
+          "github": "Bind a GitHub account (mobile auto-discovery, no address needed)",
+          "account": "Account hub (lets the mobile app sign in to this Home Assistant)",
+          "device": "Add a NovaForge device by IP address"
+        }
+      },
+      "github": {
+        "title": "Bind a GitHub account",
+        "description": "Open {url} in a browser and enter the code **{code}** (gist permission required).\n\nAfter binding, this Home Assistant's address is published to a private Gist of that account. The mobile app signing in with the same GitHub account discovers it automatically — **no address to type**.",
+        "data": {
+          "authorized": "I have authorized on GitHub"
+        }
+      },
+      "account": {
+        "title": "NovaForge account hub",
+        "description": "Sign in with the NovaForge account you use in the app (email + password). The account is handled by the NovaForge cloud service, so there is no mail server or key to configure here.\n\nOnce signed in, the app using the same account finds this Home Assistant automatically — no address and no long-lived token to type.\n\nNo account yet? Create one in the app first, then come back and sign in here.\n\nCloud endpoint: {endpoint}\nLast error: {error_detail}",
+        "data": {
+          "email": "NovaForge account email",
+          "password": "Password",
+          "cloud_endpoint": "Cloud endpoint (optional — leave empty to use the official one)"
+        }
+      },
+      "device": {
         "title": "Connect to a NovaForge device",
-        "description": "Enter the IP address of a device running NovaForge firmware.",
+        "description": "Enter the IP address of a device running NovaForge firmware and its control token (shown in NovaForge Studio → Home Assistant page).",
         "data": {
           "host": "[%key:common::config_flow::data::host%]",
+          "token": "Control token",
           "port": "[%key:common::config_flow::data::port%]"
         }
       },
       "zeroconf_confirm": {
         "title": "Discovered NovaForge device",
-        "description": "Found **{name}** (`{id}`) on your network. Do you want to add it?"
+        "description": "Found **{name}** (`{id}`) on your network. Paste the device control token from NovaForge Studio to authorize this Home Assistant instance.",
+        "data": {
+          "token": "Control token"
+        }
+      },
+      "reconfigure": {
+        "title": "NovaForge account hub",
+        "description": "Sign in again to switch the NovaForge account or the cloud endpoint used by this Home Assistant.\n\nCurrent account: {endpoint}\nLast error: {error_detail}",
+        "data": {
+          "email": "NovaForge account email",
+          "password": "Password",
+          "cloud_endpoint": "Cloud endpoint (optional — leave empty to use the official one)"
+        }
       }
     },
     "error": {
-      "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]"
+      "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
+      "invalid_token": "The device rejected the control token. Check the code in NovaForge Studio → Home Assistant page.",
+      "github_pending": "GitHub has not received your authorization yet. Enter the code in the browser, approve it, then submit here again.",
+      "github_error": "GitHub authorization failed. Please add the integration again.",
+      "invalid_auth": "Wrong email or password. Use the NovaForge account from the app, then try again.",
+      "invalid_email": "That email address looks invalid. Please check it.",
+      "cloud_error": "The NovaForge cloud service returned an error: {error_detail}"
     },
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
-      "no_device_id": "The device did not report a NovaForge hardware ID."
+      "no_device_id": "The device did not report a NovaForge hardware ID.",
+      "not_account_hub": "This step is only available on the NovaForge account hub.",
+      "reconfigure_successful": "Account updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "AI and Tencent ecosystem",
+        "description": "Credentials are stored only in Home Assistant and are never sent to the mobile app. Leave a provider key empty to disable that provider. Tencent Docs works after OAuth authorization (or a pasted access token); Tencent Meeting needs SecretId/SecretKey plus the userid that owns the meetings.",
+        "data": {
+          "qwen_api_key": "Qwen API Key",
+          "qwen_model": "Qwen text model",
+          "qwen_vision_model": "Qwen vision model",
+          "qwen_base_url": "Qwen OpenAI-compatible base URL",
+          "mimo_api_key": "Xiaomi MiMo API Key",
+          "mimo_model": "Xiaomi MiMo model",
+          "mimo_base_url": "MiMo OpenAI-compatible base URL",
+          "deepseek_api_key": "DeepSeek API Key",
+          "deepseek_model": "DeepSeek model",
+          "glm_api_key": "Zhipu GLM API Key",
+          "glm_model": "Zhipu GLM model",
+          "doubao_api_key": "Doubao (Volcengine Ark) API Key",
+          "doubao_model": "Doubao model / endpoint ID",
+          "kimi_api_key": "Kimi (Moonshot) API Key",
+          "kimi_model": "Kimi model",
+          "hunyuan_api_key": "Tencent Hunyuan API Key",
+          "hunyuan_model": "Tencent Hunyuan model",
+          "tencent_secret_id": "Tencent Cloud SecretId",
+          "tencent_secret_key": "Tencent Cloud SecretKey",
+          "tencent_knowledge_base_id": "Tencent knowledge base ID",
+          "tencent_region": "Tencent Cloud region",
+          "docs_client_id": "Tencent Docs client ID",
+          "docs_client_secret": "Tencent Docs client secret",
+          "docs_redirect_uri": "Tencent Docs OAuth redirect URI",
+          "docs_access_token": "Tencent Docs access token (optional when using OAuth)",
+          "docs_refresh_token": "Tencent Docs refresh token",
+          "meeting_secret_id": "Tencent Meeting SecretId",
+          "meeting_secret_key": "Tencent Meeting SecretKey",
+          "meeting_sdk_id": "Tencent Meeting SdkId (SDK apps only)",
+          "meeting_user_id": "Tencent Meeting userid (meeting owner)"
+        }
+      }
+    },
+    "abort": {
+      "not_account_hub": "AI settings are available only on the NovaForge account hub."
     }
   }
 }
