@@ -1,473 +1,338 @@
-"""Config flow for the NovaForge integration."""
+"""NovaForge 配置流程：统一云账号 + 设备接入，一个入口三步内完成。"""
 
 from __future__ import annotations
 
 import asyncio
-import logging
+import socket
+from ipaddress import ip_network
 from typing import Any
-from urllib.parse import quote
 
 import aiohttp
 import voluptuous as vol
 
-from homeassistant.components.zeroconf import ZeroconfServiceInfo
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
-from homeassistant.const import CONF_HOST, CONF_PORT, CONF_TOKEN
-from homeassistant.core import HomeAssistant, callback
+from homeassistant import config_entries
+from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.core import callback
+from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .cloud_account import DEFAULT_CLOUD_ENDPOINT, CloudAccount
+from .cloud_account import CloudAccount, normalize_email
 from .const import (
     CONF_DEVICE_ID,
+    CONF_EMAIL,
+    CONF_HA_URL,
+    CONF_PASSWORD,
+    CONF_TOKEN,
     DEFAULT_PORT,
     DOMAIN,
-    GITHUB_CLIENT_ID,
-    GITHUB_SCOPES,
+    SCAN_TIMEOUT,
 )
+from .coordinator import NovaForgeCoordinator
 
-_LOGGER = logging.getLogger(__name__)
+ACCOUNT_UNIQUE_ID = f"{DOMAIN}_account"
+SKIP_DEVICE = "__skip__"
 
 
-async def _fetch_state(
-    hass: HomeAssistant, host: str, port: int, token: str | None = None
-) -> dict[str, Any] | None:
-    """Fetch /api/state; None if unreachable or not NovaForge firmware.
-
-    With a token, the device enforces it: a wrong token returns 403, mapped
-    to {"_error": "invalid_token"} so the flow can show a dedicated error.
-    """
-    session = async_get_clientsession(hass)
-    url = f"http://{host}:{port}/api/state"
-    if token:
-        url += f"?token={quote(token)}"
+def _lan_ip() -> str:
+    """取本机在局域网内的出口地址。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        async with asyncio.timeout(10):
-            resp = await session.get(url)
-            if resp.status == 403:
-                return {"_error": "invalid_token"}
-            if resp.status != 200:
-                return None
-            data = await resp.json(content_type=None)
-    except (TimeoutError, aiohttp.ClientError, ValueError) as err:
-        _LOGGER.debug("Cannot reach NovaForge device at %s:%s: %s", host, port, err)
-        return None
-    if not isinstance(data, dict) or data.get("fw") != "novaforge":
-        return None
-    return data
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()
 
 
-async def _github_device_start(hass: HomeAssistant) -> dict[str, Any]:
-    """发起 GitHub Device Flow（不需要回调地址，适合 HA 与手机共用）。"""
-    session = async_get_clientsession(hass)
-    try:
-        async with session.post(
-            "https://github.com/login/device/code",
-            data={"client_id": GITHUB_CLIENT_ID, "scope": GITHUB_SCOPES},
-            headers={"Accept": "application/json"},
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as resp:
-            data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-        return {"error": f"无法连接 GitHub：{err}"}
-    if not isinstance(data, dict) or not data.get("device_code"):
-        return {"error": str((data or {}).get("error_description") or "GitHub 发起授权失败")}
-    return data
+def _clean_host(raw: Any) -> str:
+    text = str(raw or "").strip()
+    for prefix in ("http://", "https://"):
+        if text.startswith(prefix):
+            text = text[len(prefix) :]
+    return text.strip("/").split("/")[0].split(":")[0]
 
 
-async def _github_device_poll(hass: HomeAssistant, device: dict[str, Any]) -> dict[str, Any]:
-    """查询一次授权结果；pending 表示用户还没在 GitHub 上点同意。"""
-    session = async_get_clientsession(hass)
-    try:
-        async with session.post(
-            "https://github.com/login/oauth/access_token",
-            data={
-                "client_id": GITHUB_CLIENT_ID,
-                "device_code": device["device_code"],
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            },
-            headers={"Accept": "application/json"},
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as resp:
-            data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-        return {"error": f"无法连接 GitHub：{err}"}
-    if data.get("error") in ("authorization_pending", "slow_down"):
-        return {"error": "github_pending"}
-    token = data.get("access_token")
-    if not token:
-        return {"error": "github_error"}
-    try:
-        async with session.get(
-            "https://api.github.com/user",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as resp:
-            user = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        return {"error": "github_error"}
-    login = (user or {}).get("login")
-    if not login:
-        return {"error": "github_error"}
-    return {"token": token, "login": str(login)}
-
-
-class NovaForgeConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle zeroconf discovery and manual setup for NovaForge devices."""
+class NovaForgeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    """账号登录与设备接入。"""
 
     VERSION = 1
 
-    @staticmethod
-    @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> NovaForgeOptionsFlow:
-        """Return the AI options flow for the account hub."""
-        return NovaForgeOptionsFlow(config_entry)
-
     def __init__(self) -> None:
-        """Initialize the config flow."""
-        self._host: str | None = None
-        self._port: int = DEFAULT_PORT
-        self._device_id: str | None = None
-        self._name: str | None = None
-        self._token: str | None = None
-        self._github_device: dict[str, Any] | None = None
-        self._cloud_error: str = ""
+        self._session: dict[str, Any] = {}
+        self._device: dict[str, Any] = {}
+        self._hosts: list[str] = []
 
-    async def async_step_zeroconf(
-        self, discovery_info: ZeroconfServiceInfo
-    ) -> ConfigFlowResult:
-        """Handle a device discovered via _novaforge._tcp.local. mDNS."""
-        props = {str(k).lower(): v for k, v in discovery_info.properties.items()}
-        device_id = props.get("id")
-        if not device_id:
-            return self.async_abort(reason="no_device_id")
-
-        self._device_id = str(device_id)
-        self._host = str(discovery_info.host)
-        self._port = discovery_info.port or DEFAULT_PORT
-        self._name = str(props.get("name") or self._device_id)
-
-        # 硬件 ID 是唯一键：同名设备、改名都不会冲突；
-        # 已配置设备 IP 变化时自动更新地址
-        await self.async_set_unique_id(self._device_id)
-        self._abort_if_unique_id_configured(
-            updates={CONF_HOST: self._host, CONF_PORT: self._port}
-        )
-
-        self.context["title_placeholders"] = {"name": self._name}
-        return await self.async_step_zeroconf_confirm()
-
-    async def async_step_zeroconf_confirm(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Ask for the device control token of a discovered device."""
+    # ---------- 账号 ----------
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """第一步：用 NovaForge 账号登录（与手机端同一账号）。"""
         errors: dict[str, str] = {}
+        existing = self._account_entry()
+        if existing is not None:
+            self._session = {
+                CONF_EMAIL: existing.data.get(CONF_EMAIL, ""),
+                "token": existing.data.get("token", ""),
+                "tokenTs": existing.data.get("tokenTs", 0),
+                "name": existing.data.get("name", ""),
+            }
+            return await self.async_step_device()
+
         if user_input is not None:
-            token = str(user_input[CONF_TOKEN]).strip()
-            data = await _fetch_state(self.hass, self._host or "", self._port, token)
-            if data is None:
-                errors["base"] = "cannot_connect"
-            elif data.get("_error") == "invalid_token":
-                errors["base"] = "invalid_token"
-            else:
-                self._token = token
-                return self._create_entry()
-        return self.async_show_form(
-            step_id="zeroconf_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_TOKEN): str}),
-            description_placeholders={
-                "name": self._name or "NovaForge",
-                "id": self._device_id or "",
-            },
-            errors=errors,
-        )
-
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """入口菜单：账号中枢（手机 App 登录）或手动添加设备。"""
-        return self.async_show_menu(
-            step_id="user", menu_options=["github", "account", "device"]
-        )
-
-    async def async_step_github(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """绑定 GitHub 账号：手机用同一账号登录即可自动发现本 HA，无需填地址。"""
-        errors: dict[str, str] = {}
-        if self._github_device is None:
-            started = await _github_device_start(self.hass)
-            if "error" in started:
-                return self.async_show_form(
-                    step_id="github",
-                    data_schema=vol.Schema({vol.Optional("retry", default=True): bool}),
-                    description_placeholders={"code": "—", "url": "https://github.com/login/device"},
-                    errors={"base": started["error"]},
+            cloud = CloudAccount(self.hass)
+            email = normalize_email(user_input.get(CONF_EMAIL))
+            password = str(user_input.get(CONF_PASSWORD) or "")
+            if user_input.get("create_account"):
+                return await self.async_step_register(
+                    {CONF_EMAIL: email, CONF_PASSWORD: password}
                 )
-            self._github_device = started
-        if user_input is not None:
-            result = await _github_device_poll(self.hass, self._github_device)
-            if "error" in result:
-                errors["base"] = result["error"]
-            else:
-                await self.async_set_unique_id("account_github")
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=f"NovaForge GitHub（{result['login']}）",
-                    data={"hub": "github", "github": {"token": result["token"], "login": result["login"]}},
-                )
-        return self.async_show_form(
-            step_id="github",
-            data_schema=vol.Schema({vol.Required("authorized", default=True): bool}),
-            description_placeholders={
-                "code": str(self._github_device.get("user_code") or ""),
-                "url": str(self._github_device.get("verification_uri") or "https://github.com/login/device"),
-            },
-            errors=errors,
-        )
+            result = await cloud.async_login(email, password)
+            if result["ok"]:
+                self._session = self._session_from(result["account"], email)
+                return await self.async_step_device()
+            errors["base"] = self._error_key(result)
+            if result.get("code") == "BAD_CREDENTIALS":
+                errors["base"] = "not_registered"
 
-    async def async_step_account(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """用 NovaForge 统一账号登录，手机 App 随后免填地址自动发现本 HA。"""
-        errors: dict[str, str] = {}
-        await self.async_set_unique_id("account_hub")
-        self._abort_if_unique_id_configured()
-        if user_input is not None:
-            email = str(user_input.get("email") or "").strip()
-            password = str(user_input.get("password") or "")
-            endpoint = str(user_input.get("cloud_endpoint") or "").strip()
-            outcome = await CloudAccount(self.hass, endpoint).async_login(email, password)
-            if outcome.get("ok"):
-                account = dict(outcome.get("account") or {})
-                await self._async_register_home(endpoint, account)
-                return self._create_account_entry(account, email, endpoint)
-            self._cloud_error = str(outcome.get("message") or "")
-            code = str(outcome.get("code") or "")
-            if outcome.get("network_error"):
-                errors["base"] = "cannot_connect"
-            elif code in ("BAD_CREDENTIALS", "ACCOUNT_DISABLED"):
-                errors["base"] = "invalid_auth"
-            elif code == "INVALID_PARAM":
-                errors["base"] = "invalid_email"
-            else:
-                errors["base"] = "cloud_error"
-        return self.async_show_form(
-            step_id="account",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("email"): str,
-                    vol.Required("password"): str,
-                    vol.Optional("cloud_endpoint", default=""): str,
-                }
-            ),
-            errors=errors,
-            description_placeholders={
-                "endpoint": DEFAULT_CLOUD_ENDPOINT,
-                "error_detail": self._cloud_error or "—",
-            },
-        )
-
-    async def async_step_reconfigure(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """账号中枢换账号或换云端地址时用这个流程。"""
-        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
-        if entry is None or entry.data.get("hub") != "account":
-            return self.async_abort(reason="not_account_hub")
-        errors: dict[str, str] = {}
-        current = dict(entry.data.get("cloud") or {})
-        if user_input is not None:
-            email = str(user_input.get("email") or "").strip()
-            password = str(user_input.get("password") or "")
-            endpoint = str(user_input.get("cloud_endpoint") or "").strip()
-            outcome = await CloudAccount(self.hass, endpoint).async_login(email, password)
-            if not outcome.get("ok"):
-                self._cloud_error = str(outcome.get("message") or "")
-                code = str(outcome.get("code") or "")
-                if outcome.get("network_error"):
-                    errors["base"] = "cannot_connect"
-                elif code in ("BAD_CREDENTIALS", "ACCOUNT_DISABLED"):
-                    errors["base"] = "invalid_auth"
-                else:
-                    errors["base"] = "cloud_error"
-            else:
-                account = dict(outcome.get("account") or {})
-                cloud = self._cloud_data(account, email, endpoint)
-                self.hass.config_entries.async_update_entry(
-                    entry, data={**entry.data, "cloud": cloud}
-                )
-                return self.async_abort(reason="reconfigure_successful")
-        return self.async_show_form(
-            step_id="reconfigure",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("email", default=str(current.get("email") or "")): str,
-                    vol.Required("password"): str,
-                    vol.Optional("cloud_endpoint", default=str(current.get("endpoint") or "")): str,
-                }
-            ),
-            errors=errors,
-            description_placeholders={
-                "endpoint": DEFAULT_CLOUD_ENDPOINT,
-                "error_detail": self._cloud_error or "—",
-            },
-        )
-
-    @staticmethod
-    def _cloud_data(account: dict[str, Any], email: str, endpoint: str) -> dict[str, Any]:
-        """云端返回的账号 → 写进 config entry 的最小字段集（不含密码）。"""
-        return {
-            "email": str(account.get("email") or email).strip().lower(),
-            "name": str(account.get("name") or ""),
-            "id": str(account.get("id") or ""),
-            "token": str(account.get("token") or ""),
-            "tokenTs": int(account.get("tokenTs") or 0),
-            "endpoint": endpoint,
-        }
-
-    def _create_account_entry(
-        self, account: dict[str, Any], email: str, endpoint: str
-    ) -> ConfigFlowResult:
-        return self.async_create_entry(
-            title="NovaForge 账号中枢",
-            data={"hub": "account", "cloud": self._cloud_data(account, email, endpoint)},
-        )
-
-    async def async_step_device(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Handle manual setup by IP address."""
-        errors: dict[str, str] = {}
-        if user_input is not None:
-            host = str(user_input[CONF_HOST]).strip()
-            port = int(user_input.get(CONF_PORT) or DEFAULT_PORT)
-            token = str(user_input[CONF_TOKEN]).strip()
-            data = await _fetch_state(self.hass, host, port, token)
-            if data is None:
-                errors["base"] = "cannot_connect"
-            elif data.get("_error") == "invalid_token":
-                errors["base"] = "invalid_token"
-            elif not data.get("id"):
-                return self.async_abort(reason="no_device_id")
-            else:
-                self._device_id = str(data["id"])
-                self._host = host
-                self._port = port
-                self._name = str(data.get("name") or self._device_id)
-                self._token = token
-                await self.async_set_unique_id(self._device_id)
-                self._abort_if_unique_id_configured(
-                    updates={CONF_HOST: host, CONF_PORT: port}
-                )
-                return self._create_entry()
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_HOST): str,
-                    vol.Required(CONF_TOKEN): str,
-                    vol.Optional(CONF_PORT, default=DEFAULT_PORT): vol.Coerce(int),
+                    vol.Required(CONF_EMAIL): str,
+                    vol.Required(CONF_PASSWORD): str,
+                    vol.Optional("create_account", default=False): bool,
+                }
+            ),
+            errors=errors,
+            description_placeholders={"name": "NovaForge"},
+        )
+
+    async def async_step_register(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """新用户注册：邮箱 + 密码 + 密保词。"""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            cloud = CloudAccount(self.hass)
+            email = normalize_email(user_input.get(CONF_EMAIL))
+            password = str(user_input.get(CONF_PASSWORD) or "")
+            result = await cloud.async_register(
+                email, password, user_input.get("name", ""), user_input.get("security_word", "")
+            )
+            if result["ok"]:
+                self._session = self._session_from(result["account"], email)
+                return await self.async_step_device()
+            errors["base"] = self._error_key(result)
+
+        return self.async_show_form(
+            step_id="register",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_EMAIL, default=self._session.get(CONF_EMAIL, "")): str,
+                    vol.Required(CONF_PASSWORD, default=self._session.get(CONF_PASSWORD, "")): str,
+                    vol.Optional("name", default=""): str,
+                    vol.Required("security_word"): str,
                 }
             ),
             errors=errors,
         )
 
-    def _create_entry(self) -> ConfigFlowResult:
-        """Create the config entry."""
-        return self.async_create_entry(
-            title=self._name or self._device_id or "NovaForge",
-            data={
-                CONF_HOST: self._host,
-                CONF_PORT: self._port,
-                CONF_DEVICE_ID: self._device_id,
-                CONF_TOKEN: self._token or "",
-            },
+    # ---------- 设备 ----------
+    async def async_step_device(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """第二步：选择家庭里的 NovaForge 设备。"""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            host = str(user_input.get(CONF_HOST) or "").strip()
+            if host == SKIP_DEVICE:
+                return await self._async_finish(skip_device=True)
+            host = _clean_host(host)
+            port = int(user_input.get(CONF_PORT) or DEFAULT_PORT)
+            data = {
+                CONF_HOST: host,
+                CONF_PORT: port,
+                CONF_DEVICE_ID: str(user_input.get(CONF_DEVICE_ID) or host),
+                CONF_TOKEN: str(user_input.get(CONF_TOKEN) or ""),
+                CONF_HA_URL: str(user_input.get(CONF_HA_URL) or ""),
+            }
+            if await self._async_probe(host, port, data[CONF_TOKEN]):
+                self._device = data
+                return await self._async_finish()
+            errors["base"] = "cannot_connect"
+
+        if not self._hosts:
+            self._hosts = await self._async_discover()
+        options = [{"value": host, "label": f"NovaForge（{host}）"} for host in self._hosts]
+        options.append({"value": SKIP_DEVICE, "label": "先跳过，稍后再添加设备"})
+        default = self._hosts[0] if self._hosts else SKIP_DEVICE
+
+        return self.async_show_form(
+            step_id="device",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_HOST, default=default): vol.In(
+                        {item["value"]: item["label"] for item in options}
+                    ),
+                    vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
+                    vol.Optional(CONF_DEVICE_ID, default=""): str,
+                    vol.Optional(CONF_TOKEN, default=""): str,
+                    vol.Optional(CONF_HA_URL, default=""): str,
+                }
+            ),
+            errors=errors,
+            description_placeholders={"found": str(len(self._hosts))},
         )
 
+    async def _async_discover(self) -> list[str]:
+        """扫描局域网内的 NovaForge 设备。"""
+        try:
+            local_ip = await self.hass.async_add_executor_job(_lan_ip)
+        except Exception:  # noqa: BLE001
+            return []
+        if not local_ip:
+            return []
+        try:
+            network = ip_network(f"{local_ip}/24", strict=False)
+        except ValueError:
+            return []
+        session = async_get_clientsession(self.hass)
+        timeout = aiohttp.ClientTimeout(total=SCAN_TIMEOUT)
 
-    async def _async_register_home(self, endpoint: str, account: dict[str, Any]) -> None:
-        """登录成功后把本机 HA 地址写进云端通讯录，手机端即免填地址自动发现。"""
-        ha_url = self._local_ha_url()
-        if not ha_url:
-            _LOGGER.info("没有可用的 HA 外部/内部地址，跳过家庭登记")
-            return
-        outcome = await CloudAccount(self.hass, endpoint).async_register_home(
-            account, ha_url, self.hass.config.location_name or "NovaForge 家庭"
-        )
-        if not outcome.get("ok"):
-            # 登记失败不阻断安装：用户仍可在 App 里手工输入地址
-            _LOGGER.warning(
-                "家庭地址登记失败（%s）：%s", outcome.get("code"), outcome.get("message")
+        async def probe(host: str) -> str | None:
+            try:
+                async with session.get(f"http://{host}/api/state", timeout=timeout) as resp:
+                    if resp.status != 200:
+                        return None
+                    payload = await resp.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                return None
+            if isinstance(payload, dict) and (
+                payload.get("device_id") or payload.get("firmware") or "novaforge" in str(payload).lower()
+            ):
+                return host
+            return None
+
+        hosts = [str(host) for host in network.hosts()]
+        results = await asyncio.gather(*(probe(host) for host in hosts), return_exceptions=True)
+        return [item for item in results if isinstance(item, str)]
+
+    async def _async_probe(self, host: str, port: int, token: str) -> bool:
+        try:
+            coordinator = NovaForgeCoordinator(
+                self.hass,
+                host=host,
+                port=port,
+                device_id=host,
+                token=token,
             )
+            await coordinator.async_config_entry_first_refresh()
+        except Exception:  # noqa: BLE001
+            return False
+        return True
 
-    def _local_ha_url(self) -> str:
-        """取本机对外的 HA 地址，优先云端可访问的外部地址。"""
-        for value in (
-            getattr(self.hass.config, "external_url", None),
-            getattr(self.hass.config, "internal_url", None),
-        ):
-            text = str(value or "").strip().rstrip("/")
-            if text.startswith("http://") or text.startswith("https://"):
-                return text
-        return ""
+    async def _async_finish(self, skip_device: bool = False) -> FlowResult:
+        """落库：先确保账号中枢存在，再创建设备条目。"""
+        if self._account_entry() is None and self._session:
+            await self._async_create_account_entry()
+        if skip_device:
+            return self.async_abort(reason="account_only")
+        return self.async_create_entry(
+            title=f"NovaForge {self._device.get(CONF_DEVICE_ID, '')}",
+            data=self._device,
+        )
+
+    async def _async_create_account_entry(self) -> None:
+        payload = {
+            "hub": "account",
+            CONF_EMAIL: self._session.get(CONF_EMAIL, ""),
+            "token": self._session.get("token", ""),
+            "tokenTs": self._session.get("tokenTs", 0),
+            "name": self._session.get("name", ""),
+        }
+        result = await self.hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "account"}, data=payload
+        )
+        if result.get("type") is not config_entries.FlowResultType.CREATE_ENTRY:
+            return
+
+    # ---------- source=account ----------
+    async def async_step_account(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """内部来源：由设备流程一并创建账号中枢。"""
+        if user_input:
+            await self.async_set_unique_id(ACCOUNT_UNIQUE_ID)
+            self._abort_if_unique_id_configured()
+            data = dict(user_input)
+            data["hub"] = "account"
+            return self.async_create_entry(title="NovaForge 账号", data=data)
+        return self.async_abort(reason="account_only")
+
+    # ---------- 工具 ----------
+    def _account_entry(self) -> config_entries.ConfigEntry | None:
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if entry.data.get("hub") == "account":
+                return entry
+        return None
+
+    @staticmethod
+    def _session_from(account: dict[str, Any], email: str) -> dict[str, Any]:
+        return {
+            CONF_EMAIL: str(account.get("email") or email),
+            "token": str(account.get("token") or ""),
+            "tokenTs": account.get("tokenTs") or account.get("token_ts") or 0,
+            "name": str(account.get("name") or ""),
+        }
+
+    @staticmethod
+    def _error_key(result: dict[str, Any]) -> str:
+        if result.get("network_error"):
+            return "cannot_connect"
+        code = str(result.get("code") or "")
+        mapping = {
+            "BAD_CREDENTIALS": "invalid_auth",
+            "EMAIL_TAKEN": "email_taken",
+            "RATE_LIMITED": "rate_limited",
+            "CLOUD_UNAVAILABLE": "cannot_connect",
+            "INVALID_PARAM": "invalid_param",
+        }
+        return mapping.get(code, "unknown")
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> config_entries.OptionsFlow:
+        return NovaForgeOptionsFlow(config_entry)
 
 
-class NovaForgeOptionsFlow(OptionsFlow):
-    """Configure server-side AI providers without exposing credentials to clients."""
+class NovaForgeOptionsFlow(config_entries.OptionsFlow):
+    """只暴露账号续期与家庭地址登记。"""
 
-    def __init__(self, entry: ConfigEntry) -> None:
+    def __init__(self, entry: config_entries.ConfigEntry) -> None:
         self._entry = entry
 
-    async def async_step_init(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        if self._entry.data.get("hub") != "account":
-            return self.async_abort(reason="not_account_hub")
-
-        defaults = {
-            "qwen_api_key": "",
-            "qwen_model": "qwen-turbo",
-            "qwen_vision_model": "qwen-vl-plus",
-            "qwen_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-            "mimo_api_key": "",
-            "mimo_model": "mimo-v2.6-pro",
-            "mimo_base_url": "https://api.xiaomimimo.com/v1",
-            "deepseek_api_key": "",
-            "deepseek_model": "deepseek-chat",
-            "glm_api_key": "",
-            "glm_model": "glm-4-flash",
-            "doubao_api_key": "",
-            "doubao_model": "doubao-1-5-lite-32k",
-            "kimi_api_key": "",
-            "kimi_model": "moonshot-v1-8k",
-            "hunyuan_api_key": "",
-            "hunyuan_model": "hunyuan-turbos-latest",
-            "tencent_secret_id": "",
-            "tencent_secret_key": "",
-            "tencent_knowledge_base_id": "",
-            "tencent_region": "ap-guangzhou",
-            "docs_client_id": "",
-            "docs_client_secret": "",
-            "docs_redirect_uri": "",
-            "docs_access_token": "",
-            "docs_refresh_token": "",
-            "meeting_secret_id": "",
-            "meeting_secret_key": "",
-            "meeting_sdk_id": "",
-            "meeting_user_id": "",
-        }
-        current = dict(self._entry.options.get("ai") or self._entry.data.get("ai") or {})
-
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            ai = dict(current)
-            for key in defaults:
-                ai[key] = str(user_input.get(key) or "").strip()
-            options = dict(self._entry.options)
-            options["ai"] = ai
-            return self.async_create_entry(title="", data=options)
+            cloud = CloudAccount(self.hass)
+            email = normalize_email(user_input.get(CONF_EMAIL))
+            password = str(user_input.get(CONF_PASSWORD) or "")
+            if password:
+                result = await cloud.async_login(email, password)
+                if not result["ok"]:
+                    errors["base"] = NovaForgeConfigFlow._error_key(result)
+                    return self.async_show_form(step_id="init", data_schema=self._schema(), errors=errors)
+                account = result["account"]
+                data = dict(self._entry.data)
+                data.update(
+                    {
+                        CONF_EMAIL: str(account.get("email") or email),
+                        "token": str(account.get("token") or ""),
+                        "tokenTs": account.get("tokenTs") or account.get("token_ts") or 0,
+                        "name": str(account.get("name") or ""),
+                    }
+                )
+                self.hass.config_entries.async_update_entry(self._entry, data=data)
+            return self.async_create_entry(title="", data={})
+        return self.async_show_form(step_id="init", data_schema=self._schema())
 
-        schema = {
-            vol.Optional(key, default=str(current.get(key) or fallback)): str
-            for key, fallback in defaults.items()
-        }
-        return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))
+    def _schema(self) -> vol.Schema:
+        return vol.Schema(
+            {
+                vol.Required(CONF_EMAIL, default=self._entry.data.get(CONF_EMAIL, "")): str,
+                vol.Optional(CONF_PASSWORD, default=""): str,
+            }
+        )

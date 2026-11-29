@@ -1,8 +1,0 @@
-{
-  "host": "0.0.0.0",
-  "port": 8800,
-  "ha_name": "NovaForge 临时家庭",
-  "wx_appid": "wx4a3270a50e9115dd",
-  "wx_appsecret": "",
-  "mock_wx": true
-}

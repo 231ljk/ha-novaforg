@@ -1,57 +1,69 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 698792bbe4e82ee6ccb56d3c5baba08b_d1c6a3cceb8711f1aa8b525400dc9a98
+    ReservedCode1: rDCtbrirbgk2hTLP4O+yD/FM500oKK5cdeq09+pZ3EPe9K0u0sE9obIWdRuXmb2s14c6IiiZvoKzzR05zJBSkXINkt8z51Jb755wYNlB9yFk1BaoWK92Vnmh8nuBeBBVYMJQE1x5Y8nshF+ogJH+Ewm84JMXmSl4rugzIxZiYxHLpI1XQwoij8L1JWM=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 698792bbe4e82ee6ccb56d3c5baba08b_d1c6a3cceb8711f1aa8b525400dc9a98
+    ReservedCode2: rDCtbrirbgk2hTLP4O+yD/FM500oKK5cdeq09+pZ3EPe9K0u0sE9obIWdRuXmb2s14c6IiiZvoKzzR05zJBSkXINkt8z51Jb755wYNlB9yFk1BaoWK92Vnmh8nuBeBBVYMJQE1x5Y8nshF+ogJH+Ewm84JMXmSl4rugzIxZiYxHLpI1XQwoij8L1JWM=
+---
+
 # NovaForge for Home Assistant
 
-[NovaForge Studio](https://github.com/231ljk) 的官方 Home Assistant 社区集成。
-用 NovaForge 编译并烧录的 ESP32 固件内置局域网 HTTP API 与 mDNS 广播，
-安装本集成后，Home Assistant 会**自动发现设备**并创建开关 / 传感器实体——
-不需要 MQTT Broker，也不需要刷 ESPHome、Tasmota 等任何第三方固件。
+NovaForge Studio 烧录的 ESP32 固件内置局域网 HTTP API 与 mDNS 广播，本集成把设备接进 Home Assistant：自动发现设备，输出引脚生成开关、输入引脚生成二元传感器。**不需要 MQTT Broker**，也不用刷 ESPHome / Tasmota。
 
-## 工作原理
+2.0.0 起集成不再自带任何账号系统：登录、注册、会话续期、找回密码全部由腾讯云开发（CloudBase）上的 `login` 云函数统一完成，与手机 App、浏览器插件共用同一份账号与家庭通讯录。
 
-- 固件开机后通过 mDNS 广播 `_novaforge._tcp` 服务（TXT 携带硬件 ID、设备名、固件版本）
-- 集成通过 zeroconf 自动发现设备，点击确认、粘贴控制授权码即完成接入（也可手动输入 IP + 授权码）
-- 状态同步走局域网 HTTP 轮询（`GET /api/state`，10 秒一次），开关控制走 `GET /api/set`
-- **控制必须持授权令牌**：固件烧录时写入 128 位随机令牌，`/api/set` 校验令牌，
-  未持有令牌的实例（即使安装了本扩展）无法操作设备；`/api/state` 可匿名只读
-- **设备以芯片 MAC 派生的硬件 ID（形如 `nf-a4cf12ff7e2a`）作为唯一标识**：
-  多台同名设备同时接入、或之后随意修改设备名称，都不会串号、掉线或重复注册；
-  设备更换 IP 时会自动更新已配置条目的地址
+## 三步安装
 
-## 统一账号（2.0 新版）
+1. 点官网下载页的「下载 HA 集成源码」按钮，把 `novaforge-ha-2.0.0.zip` 下载到电脑并解压
+2. 把解压出来的 `custom_components/novaforge` 整个文件夹，复制到 HA 配置目录下的 `custom_components/` 里
+3. 重启 Home Assistant，打开「设置 → 设备与服务 → 添加集成」，搜索 **NovaForge**
 
-2.0 起本集成不再自带任何账号系统（旧的邮箱服务器 / Gitee / 微信 AppID 方案已彻底移除），
-安装时用 **NovaForge 统一账号**登录即可：
+也可以走 HACS：Custom repositories 填 `https://github.com/231ljk/ha-novaforg`，类别选 Integration。
 
-- 账号服务运行在**腾讯云开发 CloudBase 的 login 云函数**上，注册、登录、会话续期、
-  找回密码全部由它完成；本集成与本机都不保存密码，只保存短期会话令牌
-- 登录成功后集成会把本机 HA 地址登记到**云端家庭通讯录**，
-  手机 App / 其它端用同一个账号登录就能**自动发现这台家庭，不用手工输入地址**
-- 服务端由腾讯统一运维，无需自建服务器，也不暴露数据库给客户端
+## 配置流程（只有三步）
 
-## 安装
-
-### 方式一：HACS 自定义仓库（推荐）
-
-1. 打开 HACS → 右上角菜单 → **Custom repositories**
-2. 仓库地址填 `https://github.com/231ljk/ha-novaforg`，类别选 **Integration**
-3. 在 HACS 中安装 **NovaForge**，然后重启 Home Assistant
-
-### 方式二：手动安装
-
-1. 将 `custom_components/novaforge` 整个目录复制到 HA 配置目录下的 `custom_components/`
-2. 重启 Home Assistant
-
-## 使用
-
-1. 在 NovaForge Studio 中配置引脚，编译并烧录官方固件到 ESP32
-2. 设备联网后，打开 HA「设置 → 设备与服务」，会出现发现的 NovaForge 设备
-3. 点击确认，**粘贴 NovaForge 软件「Home Assistant」页面的设备控制授权码**；
-   输出引脚自动生成**开关**，输入引脚自动生成**二元传感器**
-
-也可以「添加集成 → NovaForge」手动输入设备 IP + 控制授权码。
-
-## 实体映射
-
-| 固件引脚 | HA 实体 | 说明 |
+| 步骤 | 要填什么 | 说明 |
 | --- | --- | --- |
-| `mode: "out"` | `switch` | 开/关写入 `value=1/0` |
-| `mode: "in"` | `binary_sensor` | 只读，10 秒轮询刷新 |
+| 1. 账号 | 邮箱 + 密码 | 与手机端同一账号；第一次用勾选「我是新用户，帮我创建账号」，同一表单内直接建号（密码 ≥ 6 位，另设密保词用于找回） |
+| 2. 设备 | 选一台自动扫描到的设备 | 没扫到就先跳过，之后「添加集成」再补；也可手动填 IP 与设备口令 |
+| 3. 完成 | — | 登录成功即把本机 HA 地址登记到云端家庭通讯录，手机端同账号免填地址 |
+
+## 目录结构（2.0.0）
+
+```
+custom_components/novaforge/
+├── __init__.py          入口：账号中枢 + 设备协调器
+├── const.py             常量（域、端点、轮询周期）
+├── cloud_account.py     云函数账号客户端（唯一账号通道）
+├── account.py           账号中枢：会话签发、家庭登记、手机端接口
+├── config_flow.py       单入口配置流程：账号 → 设备 → 完成
+├── coordinator.py       设备状态轮询与写控制
+├── switch.py            输出引脚 → switch
+├── binary_sensor.py     输入引脚 → binary_sensor
+├── ai_gateway.py        AI 能力网关
+├── tencent_services.py  腾讯生态服务
+├── manifest.json        2.0.0，local_polling
+├── strings.json         源文案
+└── translations/        en / zh-Hans
+```
+
+`_legacy_v1/` 存放已废弃的旧开发服务器与早期自建账号代码，不参与发布，也不会被打进源码包。
+
+## 账号安全
+
+- 密码只在云端校验，HA 侧仅保存云端签发的会话令牌（`token` + `tokenTs`），不落密码
+- 会话约 30 天，集成每天自动 `session-verify` 续期，失败只记日志不影响本地设备控制
+- 旧的 SMTP 邮箱服务器、Gitee OAuth、微信 AppSecret 换 openid 等方案已彻底移除
+
+## 从旧版升级
+
+2.0.0 为全新代码结构，升级步骤：删除旧的 NovaForge 集成条目 → 重启 → 重新添加集成并用统一账号登录。已接入的 ESP32 设备固件无需改动。
+
+## 兼容性
+
+- Home Assistant 2024.6 及以上
+- 设备与 HA 在同一局域网；`/api/state` 可匿名只读，`/api/set` 校验烧录时写入的设备令牌
+*（内容由AI生成，仅供参考）*
